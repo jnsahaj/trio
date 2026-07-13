@@ -1,8 +1,9 @@
 # Trio for Pi
 
-A single-session planner → executor → reviewer workflow for [Pi](https://github.com/earendil-works/pi-mono). Trio keeps one shared conversation and working tree while switching models between phases.
+A single-session planner → executor → reviewer workflow for [pi](https://pi.dev). Trio keeps one shared conversation and working tree while switching models between phases.
 
-<img width="649" height="974" alt="image" src="https://github.com/user-attachments/assets/571778a9-bca2-434a-b6cf-66c48e021209" />
+<img width="569" height="922" alt="CleanShot 2026-07-13 at 17 31 31" src="https://github.com/user-attachments/assets/d40e376e-b9c9-4478-9cff-e64eaf6a6339" />
+
 
 
 ## Install
@@ -11,13 +12,11 @@ A single-session planner → executor → reviewer workflow for [Pi](https://git
 pi install git:github.com/jnsahaj/trio
 ```
 
-Restart Pi, then run:
-
-```text
-/trio implement the requested change
+## Get Started
+```bash
+pi
+/trio setup
 ```
-
-First use opens a short setup flow: pick a model for the planner, then the executor, then either reuse the planner as the reviewer or pick a custom reviewer model.
 
 Configuration is saved to `~/.pi/agent/trio.json`. Run `/trio setup` to choose again, or edit that file to change role models and optional role settings.
 
