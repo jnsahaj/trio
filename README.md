@@ -2,6 +2,15 @@
 
 A single-session planner → executor → reviewer workflow for [Pi](https://github.com/earendil-works/pi-mono). Trio keeps one shared conversation and working tree while switching models between phases.
 
+```mermaid
+flowchart LR
+    U["User: /trio task"] --> P[Planner]
+    P -- trio_delegate_to_executor --> E[Executor]
+    E -- trio_submit_for_review --> R[Reviewer]
+    R -- trio_request_changes --> E
+    R -- trio_approve --> F[Planner final response]
+```
+
 ## Install
 
 ```bash
