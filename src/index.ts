@@ -200,6 +200,9 @@ export default function trioExtension(pi: ExtensionAPI) {
 	let configPaths: string[] = [];
 	let state: TrioWorkflowState | undefined;
 	let toolsRegistered = false;
+	// Phase framing is injected once per phase entry, not every turn. Re-injecting
+	// each turn makes the model re-narrate its role ("I'm the executor…") endlessly.
+	let announcedPhaseKey: string | undefined;
 
 	function requireConfig(): TrioConfig {
 		if (!config) throw new Error("Trio is not configured. Run /trio setup.");
@@ -336,6 +339,7 @@ export default function trioExtension(pi: ExtensionAPI) {
 
 	async function restoreOriginalState(ctx: ExtensionContext, message?: string): Promise<void> {
 		if (!state) return;
+		announcedPhaseKey = undefined;
 		const original = state.original;
 		state = { ...state, active: false, phase: "idle" };
 
@@ -503,6 +507,7 @@ export default function trioExtension(pi: ExtensionAPI) {
 
 		const currentConfig = await ensureConfigured(ctx);
 		if (!currentConfig) return;
+		announcedPhaseKey = undefined;
 		resolveRole(ctx, currentConfig.planner);
 		resolveRole(ctx, currentConfig.executor);
 		resolveRole(ctx, currentConfig.reviewer);
@@ -628,9 +633,12 @@ export default function trioExtension(pi: ExtensionAPI) {
 	});
 
 	pi.on("context", (event) => {
-		if (!state || !config) return;
+		if (!state?.active || !config) return;
+		const phaseKey = `${state.phase}:${state.reviewRound}`;
+		if (phaseKey === announcedPhaseKey) return;
 		const instructions = getPhaseInstructions(state, config);
 		if (!instructions) return;
+		announcedPhaseKey = phaseKey;
 		const phaseMessage: AgentMessage = {
 			role: "custom",
 			customType: "trio-phase",
@@ -639,6 +647,11 @@ export default function trioExtension(pi: ExtensionAPI) {
 			timestamp: Date.now(),
 		};
 		return { messages: [...event.messages, phaseMessage] };
+	});
+
+	pi.on("session_compact", () => {
+		// Compaction can summarize away the one-time phase framing; re-announce it once.
+		announcedPhaseKey = undefined;
 	});
 
 	pi.on("agent_end", async (_event, ctx) => {
