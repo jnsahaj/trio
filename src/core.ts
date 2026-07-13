@@ -14,15 +14,15 @@ export type ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhi
 export interface TrioRoleConfig {
 	provider: string;
 	model: string;
-	thinkingLevel: ThinkingLevel;
-	systemPrompt: string;
+	thinkingLevel?: ThinkingLevel;
+	systemPrompt?: string;
 }
 
 export interface TrioConfig {
 	planner: TrioRoleConfig;
 	executor: TrioRoleConfig;
 	reviewer: TrioRoleConfig;
-	maxReviewRounds: number;
+	maxReviewRounds?: number;
 }
 
 export interface ModelReference {
@@ -45,28 +45,6 @@ export interface TrioWorkflowState {
 	original: OriginalSessionState;
 }
 
-export const DEFAULT_CONFIG: TrioConfig = {
-	planner: {
-		provider: "vercel-ai-gateway",
-		model: "anthropic/claude-opus-4.8",
-		thinkingLevel: "high",
-		systemPrompt: "",
-	},
-	executor: {
-		provider: "vercel-ai-gateway",
-		model: "anthropic/claude-sonnet-4.6",
-		thinkingLevel: "low",
-		systemPrompt: "",
-	},
-	reviewer: {
-		provider: "vercel-ai-gateway",
-		model: "anthropic/claude-opus-4.8",
-		thinkingLevel: "high",
-		systemPrompt: "",
-	},
-	maxReviewRounds: 2,
-};
-
 const THINKING_LEVELS = new Set<ThinkingLevel>(["off", "minimal", "low", "medium", "high", "xhigh"]);
 const TRANSITION_TOOL_NAMES = new Set<string>(Object.values(TRANSITION_TOOLS));
 const READ_ONLY_TOOL_NAMES = ["read", "bash", "grep", "find", "ls"];
@@ -76,14 +54,13 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function readRoleConfig(value: unknown, fallback: TrioRoleConfig, label: string): TrioRoleConfig {
-	if (value === undefined) return fallback;
-	if (!isRecord(value)) throw new Error(`${label} must be an object`);
-
-	const provider = value.provider ?? fallback.provider;
-	const model = value.model ?? fallback.model;
-	const thinkingLevel = value.thinkingLevel ?? fallback.thinkingLevel;
-	const systemPrompt = value.systemPrompt ?? fallback.systemPrompt;
+function readRoleConfig(value: unknown, fallback: TrioRoleConfig | undefined, label: string): TrioRoleConfig {
+	if (value !== undefined && !isRecord(value)) throw new Error(`${label} must be an object`);
+	const role = value ?? {};
+	const provider = role.provider ?? fallback?.provider;
+	const model = role.model ?? fallback?.model;
+	const thinkingLevel = role.thinkingLevel ?? fallback?.thinkingLevel;
+	const systemPrompt = role.systemPrompt ?? fallback?.systemPrompt;
 
 	if (typeof provider !== "string" || provider.trim() === "") {
 		throw new Error(`${label}.provider must be a non-empty string`);
@@ -91,34 +68,37 @@ function readRoleConfig(value: unknown, fallback: TrioRoleConfig, label: string)
 	if (typeof model !== "string" || model.trim() === "") {
 		throw new Error(`${label}.model must be a non-empty string`);
 	}
-	if (typeof thinkingLevel !== "string" || !THINKING_LEVELS.has(thinkingLevel as ThinkingLevel)) {
+	if (thinkingLevel !== undefined && (typeof thinkingLevel !== "string" || !THINKING_LEVELS.has(thinkingLevel as ThinkingLevel))) {
 		throw new Error(`${label}.thinkingLevel must be one of ${Array.from(THINKING_LEVELS).join(", ")}`);
 	}
-	if (typeof systemPrompt !== "string") {
+	if (systemPrompt !== undefined && typeof systemPrompt !== "string") {
 		throw new Error(`${label}.systemPrompt must be a string`);
 	}
 
 	return {
 		provider: provider.trim(),
 		model: model.trim(),
-		thinkingLevel: thinkingLevel as ThinkingLevel,
-		systemPrompt,
+		...(thinkingLevel === undefined ? {} : { thinkingLevel: thinkingLevel as ThinkingLevel }),
+		...(systemPrompt === undefined ? {} : { systemPrompt }),
 	};
 }
 
-export function mergeTrioConfig(base: TrioConfig, value: unknown, source: string): TrioConfig {
+export function mergeTrioConfig(base: TrioConfig | undefined, value: unknown, source: string): TrioConfig {
 	if (!isRecord(value)) throw new Error(`${source} must contain a JSON object`);
 
-	const maxReviewRounds = value.maxReviewRounds ?? base.maxReviewRounds;
-	if (!Number.isInteger(maxReviewRounds) || (maxReviewRounds as number) < 0 || (maxReviewRounds as number) > 20) {
+	const maxReviewRounds = value.maxReviewRounds ?? base?.maxReviewRounds;
+	if (
+		maxReviewRounds !== undefined &&
+		(!Number.isInteger(maxReviewRounds) || (maxReviewRounds as number) < 0 || (maxReviewRounds as number) > 20)
+	) {
 		throw new Error(`${source}.maxReviewRounds must be an integer between 0 and 20`);
 	}
 
 	return {
-		planner: readRoleConfig(value.planner, base.planner, `${source}.planner`),
-		executor: readRoleConfig(value.executor, base.executor, `${source}.executor`),
-		reviewer: readRoleConfig(value.reviewer, base.reviewer, `${source}.reviewer`),
-		maxReviewRounds: maxReviewRounds as number,
+		planner: readRoleConfig(value.planner, base?.planner, `${source}.planner`),
+		executor: readRoleConfig(value.executor, base?.executor, `${source}.executor`),
+		reviewer: readRoleConfig(value.reviewer, base?.reviewer, `${source}.reviewer`),
+		...(maxReviewRounds === undefined ? {} : { maxReviewRounds: maxReviewRounds as number }),
 	};
 }
 
@@ -172,27 +152,28 @@ Do not edit files. When the plan is ready, call ${TRANSITION_TOOLS.delegate} wit
 The transition tool must be the only tool call in that response. Do not give the user a final answer instead of delegating.
 
 Original task:
-${state.task}`, config.planner.systemPrompt);
+${state.task}`, config.planner.systemPrompt ?? "");
 	}
 
 	if (state.phase === "executing") {
 		return appendRoleSystemPrompt(`[TRIO PHASE: EXECUTION]
 You are the executor. Implement the delegated plan in the current working tree, using the conversation and tool results as shared context.
 Run relevant tests or checks. When implementation is complete or blocked, call ${TRANSITION_TOOLS.submit} with a factual summary, tests run, and unresolved issues.
-The transition tool must be the only tool call in that response. Do not provide the final user-facing answer.`, config.executor.systemPrompt);
+The transition tool must be the only tool call in that response. Do not provide the final user-facing answer.`, config.executor.systemPrompt ?? "");
 	}
 
 	if (state.phase === "reviewing") {
-		return appendRoleSystemPrompt(`[TRIO PHASE: REVIEW — round ${state.reviewRound}/${config.maxReviewRounds}]
-You are the reviewer. Independently review the actual working-tree changes and validation evidence; do not rely only on the executor summary.
-Do not edit files yourself. If changes are needed and the review limit has not been reached, call ${TRANSITION_TOOLS.revise}. Otherwise call ${TRANSITION_TOOLS.approve} and clearly record any remaining concerns.
-The transition tool must be the only tool call in that response.`, config.reviewer.systemPrompt);
+		const round = config.maxReviewRounds === undefined ? `${state.reviewRound}` : `${state.reviewRound}/${config.maxReviewRounds}`;
+		return appendRoleSystemPrompt(`[TRIO PHASE: REVIEW — round ${round}]
+You are the reviewer. Independently review the executor's work and available validation evidence; do not rely only on the executor summary.
+Do not edit files yourself. If changes are needed, call ${TRANSITION_TOOLS.revise}. Otherwise call ${TRANSITION_TOOLS.approve} and clearly record any remaining concerns.
+The transition tool must be the only tool call in that response.`, config.reviewer.systemPrompt ?? "");
 	}
 
 	if (state.phase === "finalizing") {
 		return appendRoleSystemPrompt(`[TRIO PHASE: FINAL RESPONSE]
 The implementation has been reviewed and approved. Give the user the final concise summary, including changes made, validation run, and any remaining caveats.
-Do not call additional Trio transition tools.`, config.planner.systemPrompt);
+Do not call additional Trio transition tools.`, config.planner.systemPrompt ?? "");
 	}
 
 	return undefined;

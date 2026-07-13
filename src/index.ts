@@ -8,10 +8,10 @@ import type {
 	ExtensionContext,
 	SessionEntry,
 } from "@earendil-works/pi-coding-agent";
-import { CONFIG_DIR_NAME, getAgentDir } from "@earendil-works/pi-coding-agent";
+import { CONFIG_DIR_NAME, DynamicBorder, getAgentDir } from "@earendil-works/pi-coding-agent";
+import { Container, fuzzyFilter, getKeybindings, Input, Spacer, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import {
-	DEFAULT_CONFIG,
 	TRIO_STATE_ENTRY,
 	getPhaseInstructions,
 	getToolsForPhase,
@@ -43,11 +43,11 @@ function loadConfig(ctx: ExtensionContext): { config: TrioConfig | undefined; pa
 	const projectPath = join(ctx.cwd, CONFIG_DIR_NAME, CONFIG_FILE_NAME);
 
 	if (existsSync(globalPath)) {
-		config = mergeTrioConfig(DEFAULT_CONFIG, readJsonFile(globalPath), globalPath);
+		config = mergeTrioConfig(undefined, readJsonFile(globalPath), globalPath);
 		paths.push(globalPath);
 	}
 	if (ctx.isProjectTrusted() && existsSync(projectPath)) {
-		config = mergeTrioConfig(config ?? DEFAULT_CONFIG, readJsonFile(projectPath), projectPath);
+		config = mergeTrioConfig(config, readJsonFile(projectPath), projectPath);
 		paths.push(projectPath);
 	}
 
@@ -91,63 +91,108 @@ function formatModelOption(model: Model<any>, currentModelKey?: string): string 
 	return `${modelKey(model)} — ${details.join(" · ")}`;
 }
 
-function readEnabledModelPatterns(ctx: ExtensionContext): string[] {
-	const settingsPaths = [join(getAgentDir(), "settings.json")];
-	if (ctx.isProjectTrusted()) settingsPaths.push(join(ctx.cwd, CONFIG_DIR_NAME, "settings.json"));
-
-	let enabledModels: string[] = [];
-	for (const path of settingsPaths) {
-		if (!existsSync(path)) continue;
-		try {
-			const settings = JSON.parse(readFileSync(path, "utf8")) as { enabledModels?: unknown };
-			if (Array.isArray(settings.enabledModels) && settings.enabledModels.every((value) => typeof value === "string")) {
-				enabledModels = settings.enabledModels;
-			}
-		} catch {
-			// Pi reports malformed settings separately; onboarding can still offer a fallback shortlist.
-		}
-	}
-	return enabledModels;
+function modelSearchText(model: Model<any>): string {
+	return `${model.provider}/${model.id} ${model.name ?? ""}`.toLowerCase();
 }
 
-function matchesEnabledPattern(model: Model<any>, pattern: string): boolean {
-	const candidates = [modelKey(model), model.id, model.name];
-	const escaped = pattern.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replaceAll("*", ".*");
-	const matcher = new RegExp(`^${escaped}$`, "i");
-	return candidates.some((candidate) => matcher.test(candidate));
-}
-
-function roleScore(model: Model<any>, role: "planner" | "executor" | "reviewer"): number {
-	const value = `${model.id} ${model.name}`.toLowerCase();
-	const terms =
-		role === "executor"
-			? ["flash", "spark", "mini", "haiku", "sonnet", "sol"]
-			: ["opus", "pro", "max", "reasoning", "sonnet"];
-	let score = model.reasoning ? 5 : 0;
-	for (let index = 0; index < terms.length; index++) {
-		if (value.includes(terms[index])) score += (terms.length - index) * 10;
-	}
-	return score;
-}
-
-function getModelShortlist(
-	models: Model<any>[],
+async function chooseModel(
 	ctx: ExtensionContext,
-	role: "planner" | "executor" | "reviewer",
-): Model<any>[] {
-	const enabledPatterns = readEnabledModelPatterns(ctx);
-	const enabled = models.filter((model) => enabledPatterns.some((pattern) => matchesEnabledPattern(model, pattern)));
-	if (enabled.length > 0) return enabled.slice(0, 8);
-
+	models: Model<any>[],
+	title: string,
+): Promise<Model<any> | undefined> {
 	const currentKey = ctx.model ? modelKey(ctx.model) : undefined;
-	const ranked = [...models].sort((left, right) => roleScore(right, role) - roleScore(left, role));
-	const shortlist = currentKey ? models.filter((model) => modelKey(model) === currentKey) : [];
-	for (const model of ranked) {
-		if (shortlist.some((candidate) => modelKey(candidate) === modelKey(model))) continue;
-		shortlist.push(model);
-		if (shortlist.length === 6) break;
+	const sorted = [...models].sort((left, right) => modelKey(left).localeCompare(modelKey(right)));
+
+	// Non-interactive fallback (RPC etc.): a plain select list.
+	if (ctx.mode !== "tui") {
+		const optionToModel = new Map(sorted.map((model) => [formatModelOption(model, currentKey), model]));
+		const selected = await ctx.ui.select(title, [...optionToModel.keys()]);
+		return selected ? optionToModel.get(selected) : undefined;
 	}
-	return shortlist;
+
+	const result = await ctx.ui.custom<Model<any> | null>((tui, theme, _kb, done) => {
+		const maxVisible = 10;
+		const search = new Input();
+		search.focused = true;
+		const listContainer = new Container();
+		let filtered = sorted;
+		let selectedIndex = 0;
+
+		function renderList(): void {
+			listContainer.clear();
+			if (filtered.length === 0) {
+				listContainer.addChild(new Text(theme.fg("muted", "  No matching models"), 0, 0));
+				return;
+			}
+			const start = Math.max(0, Math.min(selectedIndex - Math.floor(maxVisible / 2), filtered.length - maxVisible));
+			const end = Math.min(start + maxVisible, filtered.length);
+			for (let index = start; index < end; index++) {
+				const model = filtered[index];
+				const isSelected = index === selectedIndex;
+				const key = modelKey(model);
+				const prefix = isSelected ? theme.fg("accent", "→ ") : "  ";
+				const label = isSelected ? theme.fg("accent", key) : key;
+				const name = model.name && model.name !== model.id ? theme.fg("muted", ` — ${model.name}`) : "";
+				const current = key === currentKey ? theme.fg("success", " ✓") : "";
+				listContainer.addChild(new Text(`${prefix}${label}${name}${current}`, 0, 0));
+			}
+			if (start > 0 || end < filtered.length) {
+				listContainer.addChild(new Text(theme.fg("dim", `  (${selectedIndex + 1}/${filtered.length})`), 0, 0));
+			}
+		}
+
+		function applyFilter(): void {
+			const query = search.getValue().trim();
+			filtered = query ? fuzzyFilter(sorted, query, modelSearchText) : sorted;
+			selectedIndex = 0;
+			renderList();
+		}
+
+		const container = new Container();
+		const border = () => new DynamicBorder((line: string) => theme.fg("accent", line));
+		container.addChild(border());
+		container.addChild(new Spacer(1));
+		container.addChild(new Text(theme.fg("accent", theme.bold(title)), 1, 0));
+		container.addChild(new Spacer(1));
+		container.addChild(search);
+		container.addChild(new Spacer(1));
+		container.addChild(listContainer);
+		container.addChild(new Spacer(1));
+		container.addChild(new Text(theme.fg("dim", "type to search · ↑↓ navigate · enter select · esc cancel"), 1, 0));
+		container.addChild(border());
+
+		renderList();
+
+		const kb = getKeybindings();
+		return {
+			render: (width: number) => container.render(width),
+			invalidate: () => container.invalidate(),
+			handleInput: (data: string) => {
+				if (kb.matches(data, "tui.select.up")) {
+					if (filtered.length > 0) {
+						selectedIndex = selectedIndex === 0 ? filtered.length - 1 : selectedIndex - 1;
+						renderList();
+					}
+				} else if (kb.matches(data, "tui.select.down")) {
+					if (filtered.length > 0) {
+						selectedIndex = selectedIndex === filtered.length - 1 ? 0 : selectedIndex + 1;
+						renderList();
+					}
+				} else if (kb.matches(data, "tui.select.confirm")) {
+					const model = filtered[selectedIndex];
+					if (model) done(model);
+				} else if (kb.matches(data, "tui.select.cancel")) {
+					done(null);
+				} else {
+					search.handleInput(data);
+					applyFilter();
+				}
+				tui.requestRender();
+			},
+		};
+	});
+
+	return result ?? undefined;
 }
 
 export default function trioExtension(pi: ExtensionAPI) {
@@ -159,79 +204,6 @@ export default function trioExtension(pi: ExtensionAPI) {
 	function requireConfig(): TrioConfig {
 		if (!config) throw new Error("Trio is not configured. Run /trio setup.");
 		return config;
-	}
-
-	async function chooseOnboardingModel(
-		ctx: ExtensionContext,
-		models: Model<any>[],
-		role: "planner" | "executor" | "reviewer",
-	): Promise<Model<any> | undefined> {
-		const currentKey = ctx.model ? modelKey(ctx.model) : undefined;
-		const shortlist = getModelShortlist(models, ctx, role);
-		const optionToModel = new Map(shortlist.map((model) => [formatModelOption(model, currentKey), model]));
-		const browseOption = "Browse other models by provider…";
-		const manualOption = "Enter an exact provider/model id…";
-		let purpose = "strongest planning and orchestration model";
-		if (role === "executor") purpose = "faster implementation model";
-		if (role === "reviewer") purpose = "independent code-review model";
-
-		while (true) {
-			const selected = await ctx.ui.select(
-				`Trio setup: choose the ${role} (${purpose})`,
-				[...optionToModel.keys(), browseOption, manualOption],
-			);
-			if (!selected) return undefined;
-			const shortlistedModel = optionToModel.get(selected);
-			if (shortlistedModel) return shortlistedModel;
-
-			if (selected === manualOption) {
-				const entered = await ctx.ui.input("Enter the exact provider/model id", "example: anthropic/claude-sonnet-4-6");
-				if (entered === undefined) continue;
-				const matched = models.find((model) => modelKey(model) === entered.trim());
-				if (matched) return matched;
-				ctx.ui.notify(`No authenticated model matches "${entered.trim()}".`, "warning");
-				continue;
-			}
-
-			const providers = [...new Set(models.map((model) => model.provider))].sort();
-			const providerOptions = providers.map((provider) => {
-				const count = models.filter((model) => model.provider === provider).length;
-				return `${provider} (${count} model${count === 1 ? "" : "s"})`;
-			});
-			const selectedProviderOption = await ctx.ui.select("Choose a model provider", providerOptions);
-			if (!selectedProviderOption) continue;
-			const provider = providers[providerOptions.indexOf(selectedProviderOption)];
-			const providerModels = models.filter((model) => model.provider === provider);
-
-			let filteredModels = providerModels;
-			if (providerModels.length > 20) {
-				const query = await ctx.ui.input(
-					`Filter ${providerModels.length} models from ${provider}`,
-					"type part of a model name, e.g. sonnet",
-				);
-				if (query === undefined) continue;
-				const normalizedQuery = query.trim().toLowerCase();
-				filteredModels = providerModels.filter((model) =>
-					`${model.id} ${model.name}`.toLowerCase().includes(normalizedQuery),
-				);
-			}
-			if (filteredModels.length === 0) {
-				ctx.ui.notify("No models matched that filter.", "warning");
-				continue;
-			}
-			if (filteredModels.length > 30) {
-				ctx.ui.notify(`That filter still matches ${filteredModels.length} models. Use a more specific filter.`, "warning");
-				continue;
-			}
-
-			const filteredOptions = new Map(
-				filteredModels
-					.sort((left, right) => modelKey(left).localeCompare(modelKey(right)))
-					.map((model) => [formatModelOption(model, currentKey), model]),
-			);
-			const filteredChoice = await ctx.ui.select(`Choose a ${provider} model`, [...filteredOptions.keys()]);
-			if (filteredChoice) return filteredOptions.get(filteredChoice);
-		}
 	}
 
 	async function runOnboarding(ctx: ExtensionContext): Promise<TrioConfig | undefined> {
@@ -247,34 +219,30 @@ export default function trioExtension(pi: ExtensionAPI) {
 			return undefined;
 		}
 
-		ctx.ui.notify(
-			"Choose a strong planner, then a faster executor. The reviewer defaults to the planner, or you can choose a separate third model. Shortlists only show models enabled in your Pi settings.",
-			"info",
-		);
-		const planner = await chooseOnboardingModel(ctx, models, "planner");
+		const planner = await chooseModel(ctx, models, "Trio setup: choose the planner model");
 		if (!planner) {
 			ctx.ui.notify("Trio setup cancelled.", "info");
 			return undefined;
 		}
-		const executor = await chooseOnboardingModel(ctx, models, "executor");
+		const executor = await chooseModel(ctx, models, "Trio setup: choose the executor model");
 		if (!executor) {
 			ctx.ui.notify("Trio setup cancelled.", "info");
 			return undefined;
 		}
 
-		const usePlannerOption = `Use planner as reviewer (default): ${modelKey(planner)}`;
-		const chooseReviewerOption = "Choose a separate reviewer model…";
+		const usePlannerOption = `Use planner as reviewer (${modelKey(planner)})`;
+		const customReviewerOption = "Select a custom reviewer model";
 		const reviewerChoice = await ctx.ui.select("Trio setup: choose the reviewer", [
 			usePlannerOption,
-			chooseReviewerOption,
+			customReviewerOption,
 		]);
 		if (!reviewerChoice) {
 			ctx.ui.notify("Trio setup cancelled.", "info");
 			return undefined;
 		}
 		let reviewer = planner;
-		if (reviewerChoice === chooseReviewerOption) {
-			const selectedReviewer = await chooseOnboardingModel(ctx, models, "reviewer");
+		if (reviewerChoice === customReviewerOption) {
+			const selectedReviewer = await chooseModel(ctx, models, "Trio setup: choose the reviewer model");
 			if (!selectedReviewer) {
 				ctx.ui.notify("Trio setup cancelled.", "info");
 				return undefined;
@@ -283,17 +251,16 @@ export default function trioExtension(pi: ExtensionAPI) {
 		}
 
 		const selectedConfig: TrioConfig = {
-			planner: { provider: planner.provider, model: planner.id, thinkingLevel: "high", systemPrompt: "" },
-			executor: { provider: executor.provider, model: executor.id, thinkingLevel: "low", systemPrompt: "" },
-			reviewer: { provider: reviewer.provider, model: reviewer.id, thinkingLevel: "high", systemPrompt: "" },
-			maxReviewRounds: 2,
+			planner: { provider: planner.provider, model: planner.id },
+			executor: { provider: executor.provider, model: executor.id },
+			reviewer: { provider: reviewer.provider, model: reviewer.id },
 		};
 		mkdirSync(getAgentDir(), { recursive: true });
 		writeFileSync(configPath, `${JSON.stringify(selectedConfig, null, 2)}\n`, "utf8");
 		config = selectedConfig;
 		configPaths = [configPath];
 		ctx.ui.notify(
-			`Trio setup complete.\nPlanner: ${modelKey(planner)}\nExecutor: ${modelKey(executor)}\nReviewer: ${modelKey(reviewer)}\nSaved to ${configPath}. Edit each role's systemPrompt there, or run /trio setup again.`,
+			`Trio setup complete.\nPlanner: ${modelKey(planner)}\nExecutor: ${modelKey(executor)}\nReviewer: ${modelKey(reviewer)}\nSaved to ${configPath}. Edit the configuration there or run /trio setup again.`,
 			"info",
 		);
 		return selectedConfig;
@@ -345,7 +312,7 @@ export default function trioExtension(pi: ExtensionAPI) {
 			const selected = await pi.setModel(model);
 			if (!selected) throw new Error(`No credentials available for ${role.provider}/${role.model}`);
 		}
-		pi.setThinkingLevel(role.thinkingLevel);
+		if (role.thinkingLevel !== undefined) pi.setThinkingLevel(role.thinkingLevel);
 	}
 
 	function activateToolsForPhase(phase: TrioPhase): void {
@@ -453,7 +420,7 @@ export default function trioExtension(pi: ExtensionAPI) {
 					content: [
 						{
 							type: "text",
-							text: `Executor submitted work for review. Inspect the actual working tree before deciding.\n\nSummary:\n${params.summary}\n\nValidation:\n${params.testsRun.length ? params.testsRun.map((test) => `- ${test}`).join("\n") : "- None reported"}${params.unresolvedIssues?.length ? `\n\nUnresolved issues:\n${params.unresolvedIssues.map((issue) => `- ${issue}`).join("\n")}` : ""}`,
+							text: `Executor submitted work for review.\n\nSummary:\n${params.summary}\n\nValidation:\n${params.testsRun.length ? params.testsRun.map((test) => `- ${test}`).join("\n") : "- None reported"}${params.unresolvedIssues?.length ? `\n\nUnresolved issues:\n${params.unresolvedIssues.map((issue) => `- ${issue}`).join("\n")}` : ""}`,
 						},
 					],
 					details: { phase: "reviewing", reviewRound: state?.reviewRound ?? 0 },
@@ -477,7 +444,10 @@ export default function trioExtension(pi: ExtensionAPI) {
 			async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 				const current = requirePhase("reviewing");
 				const currentConfig = requireConfig();
-				if (current.reviewRound >= currentConfig.maxReviewRounds) {
+				if (
+					currentConfig.maxReviewRounds !== undefined &&
+					current.reviewRound >= currentConfig.maxReviewRounds
+				) {
 					throw new Error(
 						`Maximum review rounds (${currentConfig.maxReviewRounds}) reached. Call ${TRANSITION_TOOLS.approve} and report remaining concerns.`,
 					);
@@ -583,10 +553,10 @@ export default function trioExtension(pi: ExtensionAPI) {
 					ctx.ui.notify("Trio is idle. Transition tools are not active.", "info");
 					return;
 				}
-				ctx.ui.notify(
-					`Trio phase: ${state.phase}; review rounds used: ${state.reviewRound}/${requireConfig().maxReviewRounds}`,
-					"info",
-				);
+				const maxReviewRounds = requireConfig().maxReviewRounds;
+				const reviewRounds =
+					maxReviewRounds === undefined ? `${state.reviewRound}` : `${state.reviewRound}/${maxReviewRounds}`;
+				ctx.ui.notify(`Trio phase: ${state.phase}; review rounds used: ${reviewRounds}`, "info");
 				return;
 			}
 

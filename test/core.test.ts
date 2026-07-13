@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-	DEFAULT_CONFIG,
 	TRIO_STATE_ENTRY,
 	getPhaseInstructions,
 	getToolsForPhase,
@@ -36,30 +35,70 @@ const ACTIVE_STATE: TrioWorkflowState = {
 	},
 };
 
-test("merges partial role configuration over defaults", () => {
-	const config = mergeTrioConfig(
-		DEFAULT_CONFIG,
+const TEST_CONFIG = mergeTrioConfig(
+	undefined,
+	{
+		planner: { provider: "provider", model: "planner" },
+		executor: { provider: "provider", model: "executor" },
+		reviewer: { provider: "provider", model: "reviewer" },
+	},
+	"test config",
+);
+
+test("requires all role models in a standalone configuration", () => {
+	assert.throws(
+		() => mergeTrioConfig(undefined, { planner: { provider: "provider", model: "planner" } }, "test config"),
+		/executor.provider/,
+	);
+});
+
+test("merges project role overrides over a complete global configuration", () => {
+	const globalConfig = mergeTrioConfig(
+		undefined,
 		{
-			executor: { model: "fast-model", thinkingLevel: "off" },
-			maxReviewRounds: 4,
+			planner: { provider: "provider", model: "planner" },
+			executor: { provider: "provider", model: "executor" },
+			reviewer: { provider: "provider", model: "reviewer" },
 		},
-		"test config",
+		"global config",
+	);
+	const config = mergeTrioConfig(
+		globalConfig,
+		{ executor: { model: "other-executor", thinkingLevel: "off" }, maxReviewRounds: 4 },
+		"project config",
 	);
 
-	assert.deepEqual(config.planner, DEFAULT_CONFIG.planner);
-	assert.deepEqual(config.reviewer, DEFAULT_CONFIG.reviewer);
-	assert.equal(config.executor.provider, DEFAULT_CONFIG.executor.provider);
-	assert.equal(config.executor.model, "fast-model");
+	assert.deepEqual(config.planner, globalConfig.planner);
+	assert.deepEqual(config.reviewer, globalConfig.reviewer);
+	assert.equal(config.executor.provider, "provider");
+	assert.equal(config.executor.model, "other-executor");
 	assert.equal(config.executor.thinkingLevel, "off");
 	assert.equal(config.maxReviewRounds, 4);
 });
 
+test("keeps optional role settings and review caps absent until configured", () => {
+	const config = mergeTrioConfig(
+		undefined,
+		{
+			planner: { provider: "provider", model: "planner" },
+			executor: { provider: "provider", model: "executor" },
+			reviewer: { provider: "provider", model: "reviewer", thinkingLevel: "high" },
+		},
+		"test config",
+	);
+
+	assert.equal(config.planner.thinkingLevel, undefined);
+	assert.equal(config.executor.thinkingLevel, undefined);
+	assert.equal(config.reviewer.thinkingLevel, "high");
+	assert.equal(config.maxReviewRounds, undefined);
+});
+
 test("rejects invalid configuration", () => {
 	assert.throws(
-		() => mergeTrioConfig(DEFAULT_CONFIG, { planner: { thinkingLevel: "enormous" } }, "test config"),
+		() => mergeTrioConfig(TEST_CONFIG, { planner: { thinkingLevel: "enormous" } }, "test config"),
 		/thinkingLevel/,
 	);
-	assert.throws(() => mergeTrioConfig(DEFAULT_CONFIG, { maxReviewRounds: -1 }, "test config"), /maxReviewRounds/);
+	assert.throws(() => mergeTrioConfig(TEST_CONFIG, { maxReviewRounds: -1 }, "test config"), /maxReviewRounds/);
 });
 
 test("keeps transition tools inactive while Trio is idle", () => {
@@ -97,27 +136,29 @@ test("activates only phase-appropriate transition tools", () => {
 });
 
 test("builds phase-specific instructions from shared workflow state", () => {
-	const planning = getPhaseInstructions(ACTIVE_STATE, DEFAULT_CONFIG);
+	const planning = getPhaseInstructions(ACTIVE_STATE, TEST_CONFIG);
 	assert.match(planning ?? "", /TRIO PHASE: PLANNING/);
 	assert.match(planning ?? "", new RegExp(TRANSITION_TOOLS.delegate));
 	assert.match(planning ?? "", /Implement the feature/);
 
-	const executing = getPhaseInstructions({ ...ACTIVE_STATE, phase: "executing" }, DEFAULT_CONFIG);
+	const executing = getPhaseInstructions({ ...ACTIVE_STATE, phase: "executing" }, TEST_CONFIG);
 	assert.match(executing ?? "", /TRIO PHASE: EXECUTION/);
 	assert.match(executing ?? "", new RegExp(TRANSITION_TOOLS.submit));
 
 	const reviewing = getPhaseInstructions(
 		{ ...ACTIVE_STATE, phase: "reviewing" },
 		{
-			...DEFAULT_CONFIG,
-			reviewer: { ...DEFAULT_CONFIG.reviewer, systemPrompt: "Focus on security and regressions." },
+			...TEST_CONFIG,
+			reviewer: { ...TEST_CONFIG.reviewer, systemPrompt: "Focus on security and regressions." },
 		},
 	);
 	assert.match(reviewing ?? "", /You are the reviewer/);
+	assert.match(reviewing ?? "", /REVIEW — round 0\]/);
+	assert.doesNotMatch(reviewing ?? "", /working.tree/i);
 	assert.match(reviewing ?? "", /TRIO ROLE SYSTEM PROMPT/);
 	assert.match(reviewing ?? "", /Focus on security and regressions/);
 
-	assert.equal(getPhaseInstructions({ ...ACTIVE_STATE, active: false, phase: "idle" }, DEFAULT_CONFIG), undefined);
+	assert.equal(getPhaseInstructions({ ...ACTIVE_STATE, active: false, phase: "idle" }, TEST_CONFIG), undefined);
 });
 
 test("restores the latest valid workflow state from the active branch", () => {
